@@ -1,8 +1,9 @@
 import { App, ButtonComponent, FileView, FuzzySuggestModal, Menu, Modal, Notice, Plugin, PluginSettingTab, Scope, Setting, TFile, WorkspaceLeaf } from "obsidian";
 import { boardBounds, Point } from "./board";
 import { BoardEditor } from "./editor";
-import { MAX_FILE_BYTES, parsePur } from "./parser";
-import { BoardRenderer, decodeImages } from "./renderer";
+import { DEFAULT_PUR_LIMITS, MAX_FILE_BYTES, parsePur, PurLimits } from "./parser";
+import { BoardRenderer, decodeImages, DecodeLimits, DEFAULT_DECODE_LIMITS } from "./renderer";
+import { emptyPurBytes } from "./empty-board";
 import { formatLoadMetrics, loadMetrics } from "./metrics";
 import { copyPath, sameBytes, saveVerifiedCopy } from "./save-copy";
 import { writePurCopy } from "./writer";
@@ -14,10 +15,16 @@ import { svgDataUrl } from "./svg";
 import { disposeHeicWorker, setHeicFallbackHandler } from "./heic";
 
 const VIEW_TYPE = "lazyref-pur-view";
-const BUILD_ID = "0.18.1";
+const BUILD_ID = "0.19.0";
+export type PurBoardMode = "edit" | "read";
 const IMAGE_TYPES = ["image/heic", "image/heif", "image/svg+xml", "image/gif", "image/webp",
   "image/bmp", "image/x-ms-bmp", "image/jpeg", "image/png"];
 const DEFAULT_AUTOSAVE_SECONDS = 3;
+const LOAD_LIMIT_RANGES = {
+  maxFileSizeMiB: [1, 1024],
+  maxImageMegapixels: [1, 200],
+  maxDecodedMegapixels: [1, 1000],
+} as const;
 const MIN_AUTOSAVE_SECONDS = 1;
 const MAX_AUTOSAVE_SECONDS = 60;
 
@@ -102,6 +109,27 @@ class CopyNameModal extends Modal {
     input.setAttribute("aria-label", "保存する .pur ファイル名");
     new ButtonComponent(this.contentEl).setButtonText("キャンセル").onClick(() => this.close());
     new ButtonComponent(this.contentEl).setButtonText("別名保存").onClick(() => {
+      this.resolveResult?.(input.value);
+      this.resolveResult = undefined;
+      this.close();
+    });
+  }
+  onClose(): void { this.resolveResult?.(undefined); this.resolveResult = undefined; }
+}
+
+class NewBoardNameModal extends Modal {
+  private resolveResult?: (value: string | undefined) => void;
+  constructor(app: App, private readonly suggested: string) { super(app); }
+  show(): Promise<string | undefined> {
+    return new Promise(resolve => { this.resolveResult = resolve; this.open(); });
+  }
+  onOpen(): void {
+    this.setTitle("新規 .pur ボードを作成");
+    this.contentEl.createEl("p", { text: "アクティブなファイルと同じフォルダーへ作成します（ない場合はボールトのルート）。既存ファイルは上書きしません。" });
+    const input = this.contentEl.createEl("input", { type: "text", value: this.suggested });
+    input.setAttribute("aria-label", "作成する .pur ファイル名");
+    new ButtonComponent(this.contentEl).setButtonText("キャンセル").onClick(() => this.close());
+    new ButtonComponent(this.contentEl).setButtonText("作成").onClick(() => {
       this.resolveResult?.(input.value);
       this.resolveResult = undefined;
       this.close();
@@ -688,17 +716,19 @@ class PurView extends FileView {
     try {
       if (!this.status || !this.canvas) throw new Error("onOpenでビューが初期化されていません");
       this.status.setText("ファイル読込中…");
-      if (file.stat.size > MAX_FILE_BYTES) throw new Error("64 MiBを超える .pur はこの版では開けません");
+      const purLimits = this.purPlugin.purLimits();
+      if (file.stat.size > purLimits.maxFileBytes)
+        throw new Error(`${this.purPlugin.maxFileSizeMiB} MiBを超える .pur は開けません（設定で変更できます）`);
       const bytes = new Uint8Array(await this.app.vault.readBinary(file));
       loading.signal.throwIfAborted();
       this.trace("parsing file");
       this.status.setText("PURデータを解析中…");
-      const board = await parsePur(bytes);
+      const board = await parsePur(bytes, purLimits);
       loading.signal.throwIfAborted();
       const bounds = boardBounds([...board.images, ...board.groups ?? []]);
       this.trace("decoding images");
       this.status.setText("画像を展開中…");
-      const images = await decodeImages(board.images, loading.signal);
+      const images = await decodeImages(board.images, loading.signal, this.purPlugin.decodeLimits());
       if (loading.signal.aborted) {
         for (const { bitmap } of images) bitmap.close();
         return;
@@ -713,18 +743,14 @@ class PurView extends FileView {
         this.renderer = new BoardRenderer(this.canvas, images, bounds, this.editor,
           state => { this.trace(state, loadId); },
           error => this.reportFailure("Canvas操作または描画", error), () => this.purPlugin.frontOnSelect,
-          message => { if (this.purPlugin.debug) this.trace(`interaction: ${message}`, loadId); });
+          message => { if (this.purPlugin.debug) this.trace(`interaction: ${message}`, loadId); },
+          this.purPlugin.decodeLimits());
       }
       catch (error) { for (const { bitmap } of images) bitmap.close(); throw error; }
       this.loadedFile = file;
       this.sourceBytes = bytes;
       this.warnings = board.warnings;
-      this.renderer.setEditMode(true);
-      if (this.editButton) {
-        this.editButton.dataset.editing = "true";
-        this.editButton.setText("閲覧に戻る");
-        this.editButton.setAttribute("aria-pressed", "true");
-      }
+      this.applyBoardMode(this.purPlugin.boardMode);
       const metrics = loadMetrics(bytes.byteLength, images, performance.now() - startedAt);
       const summary = board.images.length
         ? `形式 ${board.version}`
@@ -943,26 +969,35 @@ class PurView extends FileView {
       };
       const backup = await overwriteVerified({
         read: async () => new Uint8Array(await this.app.vault.readBinary(file)),
-        backup: bytes => this.purPlugin.backups.prepare(backupStore, path, bytes, current),
+        backup: bytes => this.purPlugin.createBackups
+          ? this.purPlugin.backups.prepare(backupStore, path, bytes, current)
+          : Promise.resolve(undefined),
         write: async bytes => {
           if (!current()) throw new Error("書込直前にファイルまたはビューが変更されました");
           await this.app.vault.modifyBinary(file, Uint8Array.from(bytes).buffer);
         },
       }, source, output, current);
-      if (!current()) throw new Error(`保存後にビューが変わりました。復旧用コピー: ${backup}`);
+      if (!current()) throw new Error(backup !== undefined
+        ? `保存後にビューが変わりました。復旧用コピー: ${backup}` : "保存後にビューが変わりました");
       this.sourceBytes = output;
       this.backupPath = backup;
       this.failure = "";
       this.externalChanged = false;
       editor.acceptSaved(placements);
-      try {
-        await this.purPlugin.backups.prune(backupStore, backup);
-        if (reason === "manual") new Notice(`保存しました: ${path}。直前の復旧用コピー1世代: ${backup}`, 10000);
+      if (backup !== undefined) {
+        try {
+          await this.purPlugin.backups.prune(backupStore, backup);
+          if (reason === "manual") new Notice(`保存しました: ${path}。直前の復旧用コピー1世代: ${backup}`, 10000);
+          else if (reason === "autosave") new Notice(`自動保存しました: ${path}`, 5000);
+          else new Notice(`ビューを閉じる前に保存しました: ${path}`, 5000);
+        } catch (error) {
+          this.reportFailure("ファイル保存は完了しましたが、バックアップの1世代整理は未完了です。コピーを手動で確認してください",
+            new Error(`${error instanceof Error ? error.message : String(error)}。直前の復旧用コピー: ${backup}`));
+        }
+      } else {
+        if (reason === "manual") new Notice(`保存しました: ${path}`, 10000);
         else if (reason === "autosave") new Notice(`自動保存しました: ${path}`, 5000);
         else new Notice(`ビューを閉じる前に保存しました: ${path}`, 5000);
-      } catch (error) {
-        this.reportFailure("ファイル保存は完了しましたが、バックアップの1世代整理は未完了です。コピーを手動で確認してください",
-          new Error(`${error instanceof Error ? error.message : String(error)}。直前の復旧用コピー: ${backup}`));
       }
     } catch (error) {
       this.reportFailure(`上書き保存 (${path})`, error);
@@ -986,7 +1021,15 @@ class PurView extends FileView {
   }
 
   private toggleEditMode(): void {
-    const enabled = this.editButton?.dataset.editing !== "true";
+    void this.purPlugin.setBoardMode(this.purPlugin.boardMode === "edit" ? "read" : "edit")
+      .catch(error => {
+        console.error("LazyRef PUR settings:", error);
+        new Notice(`モード設定を保存できません: ${error instanceof Error ? error.message : String(error)}`);
+      });
+  }
+
+  applyBoardMode(mode: PurBoardMode): void {
+    const enabled = mode === "edit";
     if (this.editButton) {
       this.editButton.dataset.editing = String(enabled);
       this.editButton.setText(enabled ? "閲覧に戻る" : "編集を開始");
@@ -1105,6 +1148,11 @@ export default class PurPlugin extends Plugin {
   debug = false;
   frontOnSelect = true;
   autosaveDelaySeconds = DEFAULT_AUTOSAVE_SECONDS;
+  boardMode: PurBoardMode = "edit";
+  createBackups = true;
+  maxFileSizeMiB = 64;
+  maxImageMegapixels = 40;
+  maxDecodedMegapixels = 80;
   readonly purViews = new Set<PurView>();
   readonly savingPaths = new Set<string>();
   backups!: PurBackups;
@@ -1135,6 +1183,22 @@ export default class PurPlugin extends Plugin {
     this.autosaveDelaySeconds = isAutosaveInterval(savedAutosaveSeconds)
       ? savedAutosaveSeconds
       : DEFAULT_AUTOSAVE_SECONDS;
+    this.boardMode = typeof settings === "object" && settings !== null &&
+      "boardMode" in settings && settings.boardMode === "read" ? "read" : "edit";
+    this.createBackups = !(typeof settings === "object" && settings !== null &&
+      "createBackups" in settings && settings.createBackups === false);
+    const savedFileMiB = typeof settings === "object" && settings !== null &&
+      "maxFileSizeMiB" in settings ? settings.maxFileSizeMiB : undefined;
+    if (isLimitInRange(savedFileMiB, ...LOAD_LIMIT_RANGES.maxFileSizeMiB))
+      this.maxFileSizeMiB = savedFileMiB;
+    const savedImageMp = typeof settings === "object" && settings !== null &&
+      "maxImageMegapixels" in settings ? settings.maxImageMegapixels : undefined;
+    if (isLimitInRange(savedImageMp, ...LOAD_LIMIT_RANGES.maxImageMegapixels))
+      this.maxImageMegapixels = savedImageMp;
+    const savedDecodedMp = typeof settings === "object" && settings !== null &&
+      "maxDecodedMegapixels" in settings ? settings.maxDecodedMegapixels : undefined;
+    if (isLimitInRange(savedDecodedMp, ...LOAD_LIMIT_RANGES.maxDecodedMegapixels))
+      this.maxDecodedMegapixels = savedDecodedMp;
     const records = typeof settings === "object" && settings !== null && "backups" in settings ? settings.backups : undefined;
     this.backups = new PurBackups(records, backups => this.persistPurSettings({ backups }));
     this.backupRecords = this.backups.snapshot();
@@ -1145,6 +1209,24 @@ export default class PurPlugin extends Plugin {
       });
     }));
     this.addSettingTab(new PurSettings(this.app, this));
+    this.addCommand({
+      id: "toggle-board-mode",
+      name: "PURボード: 編集モード/読み込みモードを切り替え",
+      checkCallback: checking => {
+        if (!this.app.workspace.getActiveViewOfType(PurView)) return false;
+        if (!checking) void this.setBoardMode(this.boardMode === "edit" ? "read" : "edit")
+          .catch(error => {
+            console.error("LazyRef PUR settings:", error);
+            new Notice(`モード設定を保存できません: ${error instanceof Error ? error.message : String(error)}`);
+          });
+        return true;
+      },
+    });
+    this.addCommand({
+      id: "create-board",
+      name: "PURボード: 新規ボードを作成",
+      callback: () => { void this.createNewBoard(); },
+    });
     setHeicFallbackHandler(message => {
       this.diagnostics.pluginStage = `HEIC fallback: ${message}`;
       new Notice(message, 10000);
@@ -1249,6 +1331,66 @@ export default class PurPlugin extends Plugin {
     for (const view of this.purViews) view.applyPurDebug();
   }
 
+  purLimits(): PurLimits {
+    return {
+      maxFileBytes: this.maxFileSizeMiB * 1024 * 1024,
+      maxImagePixels: this.maxImageMegapixels * 1_000_000,
+      maxImages: DEFAULT_PUR_LIMITS.maxImages,
+      maxItems: DEFAULT_PUR_LIMITS.maxItems,
+    };
+  }
+
+  decodeLimits(): DecodeLimits {
+    return {
+      maxDecodedPixels: this.maxDecodedMegapixels * 1_000_000,
+      maxImagePixels: this.maxImageMegapixels * 1_000_000,
+      displayLongSide: DEFAULT_DECODE_LIMITS.displayLongSide,
+    };
+  }
+
+  async setBoardMode(mode: PurBoardMode): Promise<void> {
+    await this.persistPurSettings({ boardMode: mode });
+    for (const view of this.purViews) view.applyBoardMode(mode);
+  }
+
+  async setCreateBackups(value: boolean): Promise<void> {
+    await this.persistPurSettings({ createBackups: value });
+  }
+
+  async setLoadLimit(field: "maxFileSizeMiB" | "maxImageMegapixels" | "maxDecodedMegapixels",
+      value: number): Promise<void> {
+    const [min, max] = LOAD_LIMIT_RANGES[field];
+    if (!Number.isInteger(value) || value < min || value > max)
+      throw new RangeError(`読み込み上限は${min}～${max}の整数で指定してください`);
+    const patch = field === "maxFileSizeMiB" ? { maxFileSizeMiB: value }
+      : field === "maxImageMegapixels" ? { maxImageMegapixels: value }
+      : { maxDecodedMegapixels: value };
+    await this.persistPurSettings(patch);
+  }
+
+  async createNewBoard(): Promise<void> {
+    const name = await new NewBoardNameModal(this.app, "新規ボード.pur").show();
+    if (name === undefined) return;
+    const trimmed = name.trim();
+    if (!trimmed) { new Notice("ファイル名を入力してください"); return; }
+    const fileName = /\.pur$/i.test(trimmed) ? trimmed : `${trimmed}.pur`;
+    const parent = this.app.workspace.getActiveFile()?.parent;
+    const folder = parent && parent.path !== "/" ? parent.path : "";
+    const path = folder ? `${folder}/${fileName}` : fileName;
+    if (this.app.vault.getAbstractFileByPath(path)) {
+      new Notice(`既に存在します: ${path}`);
+      return;
+    }
+    try {
+      const bytes = emptyPurBytes();
+      const file = await this.app.vault.createBinary(path, bytes.buffer as ArrayBuffer);
+      await this.app.workspace.getLeaf("tab").openFile(file);
+    } catch (error) {
+      console.error("LazyRef PUR Viewer:", error);
+      new Notice(`新規ボードを作成できません: ${error instanceof Error ? error.message : String(error)}`, 10000);
+    }
+  }
+
   async setAutosaveInterval(seconds: number): Promise<void> {
     if (!isAutosaveInterval(seconds)) throw new RangeError("自動保存の待ち時間は1～60秒で指定してください");
     await this.persistPurSettings({ autosaveDelaySeconds: seconds });
@@ -1276,6 +1418,11 @@ export default class PurPlugin extends Plugin {
     frontOnSelect?: boolean;
     autosaveDelaySeconds?: number;
     backups?: BackupRecord[];
+    boardMode?: PurBoardMode;
+    createBackups?: boolean;
+    maxFileSizeMiB?: number;
+    maxImageMegapixels?: number;
+    maxDecodedMegapixels?: number;
   }): Promise<void> {
     const result = this.settingsQueue.then(async () => {
       const next = {
@@ -1284,6 +1431,11 @@ export default class PurPlugin extends Plugin {
         frontOnSelect: this.frontOnSelect,
         autosaveDelaySeconds: this.autosaveDelaySeconds,
         backups: this.backupRecords,
+        boardMode: this.boardMode,
+        createBackups: this.createBackups,
+        maxFileSizeMiB: this.maxFileSizeMiB,
+        maxImageMegapixels: this.maxImageMegapixels,
+        maxDecodedMegapixels: this.maxDecodedMegapixels,
         ...patch,
       };
       await this.saveData.call(this, next);
@@ -1295,10 +1447,20 @@ export default class PurPlugin extends Plugin {
       this.frontOnSelect = next.frontOnSelect;
       this.autosaveDelaySeconds = next.autosaveDelaySeconds;
       this.backupRecords = next.backups;
+      this.boardMode = next.boardMode;
+      this.createBackups = next.createBackups;
+      this.maxFileSizeMiB = next.maxFileSizeMiB;
+      this.maxImageMegapixels = next.maxImageMegapixels;
+      this.maxDecodedMegapixels = next.maxDecodedMegapixels;
     });
     this.settingsQueue = result.catch(() => undefined);
     return result;
   }
+}
+
+function isLimitInRange(value: unknown, min: number, max: number): value is number {
+  return typeof value === "number" && Number.isInteger(value) &&
+    value >= min && value <= max;
 }
 
 function isAutosaveInterval(value: unknown): value is number {
@@ -1355,5 +1517,53 @@ class PurSettings extends PluginSettingTab {
               }
             }
           }));
+      new Setting(this.containerEl).setName("ボードのモード")
+        .setDesc("開いている全ボードと、次に開くボードへ反映されます。ツールバーのボタンやコマンドパレット（「PURボード: 編集モード/読み込みモードを切り替え」）からも切り替えできます。")
+        .addDropdown(dropdown => dropdown
+          .addOptions({ edit: "編集モード", read: "読み込みモード" })
+          .setValue(this.purPlugin.boardMode)
+          .onChange(async value => {
+            try {
+              await this.purPlugin.setBoardMode(value as PurBoardMode);
+            } catch (error) {
+              console.error("LazyRef PUR settings:", error);
+              new Notice(`モード設定を保存できません: ${error instanceof Error ? error.message : String(error)}`);
+              dropdown.setValue(this.purPlugin.boardMode);
+            }
+          }));
+      new Setting(this.containerEl).setName("保存時に復旧用コピーを作成")
+        .setDesc("上書き保存の前に、元ファイルの復旧用コピー（1世代）を自動で作ります。オフにすると、コピーを作らずに保存します。")
+        .addToggle(toggle => toggle.setValue(this.purPlugin.createBackups).onChange(async value => {
+          try {
+            await this.purPlugin.setCreateBackups(value);
+          } catch (error) {
+            console.error("LazyRef PUR settings:", error);
+            new Notice(`バックアップ設定を保存できません: ${error instanceof Error ? error.message : String(error)}`);
+            toggle.setValue(this.purPlugin.createBackups);
+          }
+        }));
+      const limitField = (name: string, desc: string,
+          field: "maxFileSizeMiB" | "maxImageMegapixels" | "maxDecodedMegapixels") => {
+        new Setting(this.containerEl).setName(name).setDesc(desc)
+          .addText(text => text.setValue(String(this.purPlugin[field])).onChange(async raw => {
+            const value = Number(raw);
+            const [min, max] = LOAD_LIMIT_RANGES[field];
+            if (!Number.isInteger(value) || value < min || value > max ||
+                value === this.purPlugin[field]) return;
+            try {
+              await this.purPlugin.setLoadLimit(field, value);
+            } catch (error) {
+              console.error("LazyRef PUR settings:", error);
+              new Notice(`読み込み上限を保存できません: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }));
+      };
+      limitField("最大ファイルサイズ（MiB）",
+        "開ける .pur の上限です（1～1024、初期値64）。次に開くボードから反映されます。", "maxFileSizeMiB");
+      limitField("1画像の上限（メガピクセル）",
+        "1枚の画像の画素数の上限です（1～200、初期値40）。次に開くボードから反映されます。", "maxImageMegapixels");
+      limitField("デコード合計の上限（メガピクセル）",
+        "表示用に展開する画素数の合計上限です（1～1000、初期値80）。次に開くボードから反映されます。", "maxDecodedMegapixels");
+
   }
 }

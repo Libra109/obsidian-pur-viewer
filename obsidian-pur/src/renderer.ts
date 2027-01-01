@@ -1,5 +1,5 @@
 import { check } from "./binary";
-import { BoardImage, boardBounds, Bounds, Clip, compareImageStack, invert, Matrix, multiply, Point, transform } from "./board";
+import { BoardImage, boardBounds, Bounds, Clip, compareImageStack, invert, Matrix, multiply, Point, transform, transformedBounds } from "./board";
 import { Camera, gesturePoints } from "./camera";
 import { Alignment, BoardEditor } from "./editor";
 import { drawGrid } from "./grid";
@@ -15,26 +15,65 @@ const ROTATION_CURSOR = `url("data:image/svg+xml,${encodeURIComponent(
   '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M7.2 8.2A7 7 0 1 1 5 13" fill="none" stroke="#111" stroke-width="4" stroke-linecap="round"/><path d="M7.2 8.2V3.8M7.2 8.2h4.4" fill="none" stroke="#111" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/><path d="M7.2 8.2A7 7 0 1 1 5 13" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"/><path d="M7.2 8.2V3.8M7.2 8.2h4.4" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 )}") 12 12, crosshair`;
 
-export async function decodeImages(images: BoardImage[], signal: AbortSignal): Promise<DecodedImage[]> {
+export interface DecodeLimits {
+  /** Total decoded-pixel budget across the whole board. */
+  maxDecodedPixels: number;
+  /** Per-image native pixel cap, mirroring the parser limit. */
+  maxImagePixels: number;
+  /** Long-side cap for the bitmaps decoded at load time. The renderer
+   * re-decodes individual images at higher resolution when they are
+   * zoomed in, and back down when they are zoomed out or off-screen. */
+  displayLongSide: number;
+}
+
+export const DEFAULT_DECODE_LIMITS: DecodeLimits = {
+  maxDecodedPixels: 80_000_000,
+  maxImagePixels: 40_000_000,
+  displayLongSide: 1600,
+};
+
+/** Mime types the raster decoder can downscale on request. SVG and HEIC are
+ * always decoded at native size. */
+export const RESIZABLE_MIMES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"];
+
+/** The bitmap size that fits an image within a long-side cap, never upscaling. */
+export function displaySizeFor(width: number, height: number, longSide: number): { width: number; height: number } {
+  const long = Math.max(width, height);
+  if (long <= longSide) return { width, height };
+  const scale = longSide / long;
+  return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
+}
+
+export async function decodeImages(images: BoardImage[], signal: AbortSignal,
+    limits: DecodeLimits = DEFAULT_DECODE_LIMITS): Promise<DecodedImage[]> {
   const decoded: DecodedImage[] = [];
   let pixels = 0;
   try {
     for (const image of images) {
       signal.throwIfAborted();
       if (["image/gif", "image/webp", "image/bmp", "image/svg+xml"].includes(image.mime)) {
-        const dimensions = imageDimensions(image.data);
+        const dimensions = imageDimensions(image.data, limits.maxImagePixels);
         check(dimensions.width === image.width && dimensions.height === image.height,
           "画像ヘッダーの寸法と保存寸法が一致しません");
       }
-      check(pixels + image.width * image.height <= 80_000_000, "合計80メガピクセルの上限を超えています");
+      const target = RESIZABLE_MIMES.includes(image.mime)
+        ? displaySizeFor(image.width, image.height, limits.displayLongSide) : undefined;
+      const expected = target ?? { width: image.width, height: image.height };
+      check(pixels + expected.width * expected.height <= limits.maxDecodedPixels,
+        `合計${limits.maxDecodedPixels / 1_000_000}メガピクセルの上限を超えています`);
       const bitmap = await decodeRaster(image.data, image.mime, signal, {
-        maxPixels: 80_000_000 - pixels, width: image.width, height: image.height,
-      });
+        maxPixels: limits.maxDecodedPixels - pixels, width: image.width, height: image.height,
+      }, target);
       if (signal.aborted) { bitmap.close(); signal.throwIfAborted(); }
       pixels += bitmap.width * bitmap.height;
-      if (bitmap.width !== image.width || bitmap.height !== image.height || pixels > 80_000_000) {
+      // A decoder may ignore the resize request and return the native size;
+      // anything else means the decoded frame does not match the file.
+      const matches = bitmap.width === expected.width && bitmap.height === expected.height ||
+        bitmap.width === image.width && bitmap.height === image.height;
+      if (!matches || pixels > limits.maxDecodedPixels) {
         bitmap.close();
-        throw new Error("画像の実寸が保存寸法と異なるか、合計80メガピクセルの上限を超えています");
+        throw new Error(
+          `画像の実寸が保存寸法と異なるか、合計${limits.maxDecodedPixels / 1_000_000}メガピクセルの上限を超えています`);
       }
       decoded.push({ image, bitmap });
     }
@@ -148,6 +187,9 @@ export class BoardRenderer {
   private fitted = false;
   private disposed = false;
   private pendingFront?: number;
+  private resolutionTimer?: ReturnType<typeof setTimeout>;
+  private readonly resolutionAbort = new AbortController();
+  private readonly resolutionBusy = new Set<number>();
   private readonly tieOrder = new Map<number, number>();
   private transformDiagnostic?: TransformDiagnostic;
   private groupFrame?: { geometry: ImageGeometry; states: {
@@ -185,6 +227,7 @@ export class BoardRenderer {
     private readonly onError: (error: unknown) => void = error => console.error("LazyRef PUR Viewer:", error),
     private readonly frontOnSelect: () => boolean = () => false,
     private readonly onInteractionDiagnostic: (message: string) => void = () => {},
+    private readonly decodeLimits: DecodeLimits = DEFAULT_DECODE_LIMITS,
   ) {
     images.forEach(({ image }, index) => this.tieOrder.set(image.id, index));
     const context = canvas.getContext("2d");
@@ -602,6 +645,7 @@ export class BoardRenderer {
       }
       if (diagnostic) diagnostic.renderedFrames++;
       this.onState(`frame drawn; canvas ${this.canvas.clientWidth} x ${this.canvas.clientHeight}; images ${this.editor.images.length}`);
+      this.scheduleResolutionRefresh();
     } catch (error) {
       if (diagnostic)
         this.onInteractionDiagnostic(`${diagnostic.kind} draw failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -699,8 +743,63 @@ export class BoardRenderer {
     return undefined;
   }
 
+  private scheduleResolutionRefresh(): void {
+    if (this.disposed || this.resolutionTimer !== undefined) return;
+    this.resolutionTimer = setTimeout(() => {
+      this.resolutionTimer = undefined;
+      void this.refreshResolutions();
+    }, 180);
+  }
+
+  /** Keep each bitmap near the resolution it is actually displayed at:
+   * re-decode zoomed-in images closer to native size, and shrink images
+   * that are zoomed out or off-screen back towards the display cap.
+   * Best-effort: any failure keeps the current bitmap. */
+  private async refreshResolutions(): Promise<void> {
+    if (this.disposed || !this.canvas.clientWidth || !this.canvas.clientHeight) return;
+    const ratio = this.canvas.width / this.canvas.clientWidth;
+    const view = { x: -this.camera.x / this.camera.scale, y: -this.camera.y / this.camera.scale,
+      width: this.canvas.clientWidth / this.camera.scale, height: this.canvas.clientHeight / this.camera.scale };
+    for (const entry of this.activeImages()) {
+      if (this.disposed) return;
+      const { image, bitmap } = entry;
+      if (!RESIZABLE_MIMES.includes(image.mime) || this.resolutionBusy.has(image.id)) continue;
+      const nativeLong = Math.max(image.width, image.height);
+      const currentLong = Math.max(bitmap.width, bitmap.height);
+      const bounds = transformedBounds([image]);
+      const visible = bounds.x < view.x + view.width && bounds.x + bounds.width > view.x &&
+        bounds.y < view.y + view.height && bounds.y + bounds.height > view.y;
+      const desired = visible
+        ? Math.min(nativeLong, Math.ceil(Math.max(bounds.width, bounds.height) * this.camera.scale * ratio * 1.15))
+        : Math.min(nativeLong, this.decodeLimits.displayLongSide);
+      const floor = Math.min(nativeLong, this.decodeLimits.displayLongSide);
+      let target: number | undefined;
+      if (desired > currentLong * 1.3 && currentLong < nativeLong) target = desired;
+      else if (desired < currentLong * 0.5 && currentLong > floor) target = Math.max(floor, desired);
+      if (target === undefined) continue;
+      const size = displaySizeFor(image.width, image.height, target);
+      const totalPixels = this.images.reduce((sum, e) => sum + e.bitmap.width * e.bitmap.height, 0);
+      if (totalPixels - bitmap.width * bitmap.height + size.width * size.height >
+          this.decodeLimits.maxDecodedPixels && size.width * size.height > bitmap.width * bitmap.height)
+        continue;
+      this.resolutionBusy.add(image.id);
+      try {
+        const fresh = await decodeRaster(image.data, image.mime, this.resolutionAbort.signal,
+          { width: image.width, height: image.height }, size);
+        if (this.disposed || !this.images.includes(entry)) { fresh.close(); return; }
+        if (Math.max(fresh.width, fresh.height) === currentLong) { fresh.close(); continue; }
+        entry.bitmap = fresh;
+        bitmap.close();
+        this.render();
+      } catch { /* keep the current bitmap */ }
+      finally { this.resolutionBusy.delete(image.id); }
+    }
+  }
+
   dispose(): void {
     this.disposed = true;
+    if (this.resolutionTimer !== undefined) clearTimeout(this.resolutionTimer);
+    this.resolutionAbort.abort();
     this.events.abort();
     this.observer.disconnect();
     this.pointers.clear();

@@ -53,6 +53,7 @@ test("first and consecutive saves retain only the immediately preceding bytes, i
         live = bytes.slice();
       },
     }, source, output, () => true);
+    assert.ok(backup !== undefined);
     await h.backups.prune(h.store, backup);
     assert.equal(h.files.size, 1);
     assert.equal(h.records.length, 1);

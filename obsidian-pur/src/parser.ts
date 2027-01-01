@@ -4,7 +4,29 @@ import { check, Reader, verifyChecksum } from "./binary";
 import { Board, BoardImage, compareImageStack, IDENTITY, imageMime, invert, Matrix, multiply, StoredRow, updateHierarchy } from "./board";
 import { compareOrder, decodeClip, decodeOrder, decodeTransform, Rational } from "./codecs";
 
-export const MAX_FILE_BYTES = 64 * 1024 * 1024;
+export interface PurLimits {
+  /** Maximum .pur file size accepted by the parser. */
+  maxFileBytes: number;
+  /** Maximum pixel count of a single image. */
+  maxImagePixels: number;
+  /** Maximum number of source images in one board. */
+  maxImages: number;
+  /** Maximum number of image items in one board. */
+  maxItems: number;
+}
+
+export const DEFAULT_PUR_LIMITS: PurLimits = {
+  maxFileBytes: 64 * 1024 * 1024,
+  maxImagePixels: 40_000_000,
+  maxImages: 10_000,
+  maxItems: 10_000,
+};
+
+export const MAX_FILE_BYTES = DEFAULT_PUR_LIMITS.maxFileBytes;
+
+function megapixels(pixels: number): string {
+  return pixels % 1_000_000 === 0 ? String(pixels / 1_000_000) : String(pixels / 1_000_000);
+}
 let engine: Promise<SqlJsStatic> | undefined;
 
 export function sqlite(): Promise<SqlJsStatic> {
@@ -42,10 +64,14 @@ function rows(db: Database, query: string): Row[] {
   } finally { statement.free(); }
 }
 
-function storedRows(db: Database, table: string, where = ""): Map<number, StoredRow> {
+function storedRows(db: Database, table: string, where = "",
+    exclude: ReadonlySet<string> = new Set()): Map<number, StoredRow> {
   const columns = rows(db, `PRAGMA table_info("${table}")`).map(row => String(row.name));
   const quoted = (name: string) => `"${name.replace(/"/g, '""')}"`;
-  const expressions = columns.flatMap((column, index) => [
+  const expressions = columns.flatMap((column, index) => exclude.has(column) ? [
+    `NULL AS ${quoted(column)}`,
+    `'null' AS "__stored_type_${index}"`,
+  ] : [
     `CASE WHEN typeof(${quoted(column)})='text' THEN CAST(${quoted(column)} AS BLOB)
       ELSE ${quoted(column)} END AS ${quoted(column)}`,
     `typeof(${quoted(column)}) AS "__stored_type_${index}"`,
@@ -81,19 +107,27 @@ function storedVariant(row: Row, column: string): SqlValue {
   return new TextDecoder("utf-8", { fatal: true }).decode(value);
 }
 
-export async function parsePur(bytes: Uint8Array): Promise<Board> {
-  check(bytes.length <= MAX_FILE_BYTES, "64 MiBを超える .pur はこの版では開けません");
+async function openDatabase(bytes: Uint8Array): Promise<Database> {
+  const database = extractDatabase(bytes);
+  const SQL = await sqlite();
+  // sql.js copies the bytes into its Wasm heap, so the extracted array and
+  // the caller's container bytes can be released once this helper returns.
+  return new SQL.Database(database);
+}
+
+export async function parsePur(bytes: Uint8Array,
+    limits: PurLimits = DEFAULT_PUR_LIMITS): Promise<Board> {
+  check(bytes.length <= limits.maxFileBytes,
+    `${Math.round(limits.maxFileBytes / (1024 * 1024))} MiBを超える .pur は開けません`);
   const r = new Reader(bytes);
   const version = r.string();
   check(version === "2.1", `未対応の .pur 形式です: ${version}。このプラグインはコンテナー2.1のみ対応しています`);
-  const database = extractDatabase(bytes);
-  const SQL = await sqlite();
-  const db = new SQL.Database(database);
-  try { return boardFromDatabase(db); }
+  const db = await openDatabase(bytes);
+  try { return boardFromDatabase(db, limits); }
   finally { db.close(); }
 }
 
-export function boardFromDatabase(db: Database): Board {
+export function boardFromDatabase(db: Database, limits: PurLimits = DEFAULT_PUR_LIMITS): Board {
   db.run("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;");
   check(rows(db, "PRAGMA application_id")[0]?.application_id === 940753918,
     "PureRefのデータベースではありません");
@@ -111,9 +145,13 @@ export function boardFromDatabase(db: Database): Board {
     .map(row => ({ id: integer(row.id, "items.id"), order: decodeOrder(storedVariant(row, "sort_order")) }));
   topRoots.sort((a, b) => compareOrder(a.order, b.order) || a.id - b.id);
   board.frontmostRootId = topRoots[topRoots.length - 1]?.id;
-  const sourceRows = storedRows(db, "images", "LIMIT 10001");
-  check(sourceRows.size <= 10000, "画像数が10000件の上限を超えています");
-  const images = new Map([...sourceRows].map(([id, row]) => [id, row.values]));
+  // Load image metadata first without the data blobs. The blobs of every
+  // image in the file used to be materialised up front; now only the images
+  // actually displayed are fetched (below), which keeps the parse peak low
+  // on boards that carry undisplayed or externally linked images.
+  const sourceMeta = storedRows(db, "images", `LIMIT ${limits.maxImages + 1}`, new Set(["data"]));
+  check(sourceMeta.size <= limits.maxImages, `画像数が${limits.maxImages}件の上限を超えています`);
+  const images = new Map([...sourceMeta].map(([id, row]) => [id, row.values]));
   const hierarchyRows = rows(db, `SELECT id,parent,z,opacity,locked,
     CAST(transform AS BLOB) AS transform,typeof(transform) AS transform_type,
     CAST(sort_order AS BLOB) AS sort_order,typeof(sort_order) AS sort_order_type FROM items LIMIT 20001`);
@@ -184,8 +222,8 @@ export function boardFromDatabase(db: Database): Board {
     CAST(ii.image_transform AS BLOB) AS image_transform,typeof(ii.image_transform) AS image_transform_type,
     CAST(ii.image_bounds AS BLOB) AS image_bounds,typeof(ii.image_bounds) AS image_bounds_type,
     ii.image,ii.flags,ii.playback_state,ii.playback_frame
-    FROM items i JOIN items_images ii ON i.id=ii.id ORDER BY i.id LIMIT 10001`);
-  check(items.length <= 10000, "画像項目数が10000件の上限を超えています");
+    FROM items i JOIN items_images ii ON i.id=ii.id ORDER BY i.id LIMIT ${limits.maxItems + 1}`);
+  check(items.length <= limits.maxItems, `画像項目数が${limits.maxItems}件の上限を超えています`);
   const ordered: { image: BoardImage; order: Rational }[] = [];
   const groupItems: BoardImage[] = [];
   const groupRows = storedRows(db, "items_groups"), baseRows = storedRows(db, "items");
@@ -210,36 +248,36 @@ export function boardFromDatabase(db: Database): Board {
       group: { color, stored: groupRows.get(id) },
       stored: { item: baseRows.get(id)!, imageItem: groupRows.get(id)!, source: groupRows.get(id)! } });
   }
+  // Candidates carry everything except the image bytes and the mime type
+  // derived from them; the blobs are fetched afterwards, only for the
+  // sources these items actually reference.
+  const candidates: { order: Rational; image: BoardImage; sourceId: number;
+    playbackState: number; playbackFrame: number }[] = [];
   for (const row of items) {
     const id = integer(row.id, "items.id");
     const parent = parentOf(row);
     if (parent === null) continue;
     const source = row.image === null ? undefined : images.get(integer(row.image, "image"));
-    if (!source || source.source_type !== 1 || !(source.data instanceof Uint8Array)) {
+    if (!source || source.source_type !== 1) {
       warnings.add("外部リンク画像または画像データのない項目は表示していません"); continue;
-    }
-    const mime = imageMime(source.data);
-    if (mime !== "image/gif" && (number(row.playback_state, "playback_state", 0) !== 0 ||
-        number(row.playback_frame, "playback_frame", 0) !== 0)) {
-      warnings.add("動画と保存された再生フレームは未対応のため表示していません"); continue;
     }
     // Both the default 0 and the real 2.1.3 fixture's 1 are accepted.
     // Other bits have no verified rendering semantics in the current corpus.
     if (![0, 1].includes(number(row.flags, "flags", 0))) {
       warnings.add("未対応の画像フラグを持つ項目は表示していません"); continue;
     }
-    if (!mime) {
-      warnings.add("PNG、JPEG、GIF、WebP、BMP、SVG、HEIC以外の画像は表示していません"); continue;
-    }
     const width = integer(source.width, "width"), height = integer(source.height, "height");
-    check(width > 0 && height > 0 && width * height <= 40_000_000,
-      `画像 ${id} が40メガピクセルの上限を超えるか、寸法が不正です`);
+    check(width > 0 && height > 0 && width * height <= limits.maxImagePixels,
+      `画像 ${id} が${megapixels(limits.maxImagePixels)}メガピクセルの上限を超えるか、寸法が不正です`);
     const opacity = number(row.opacity, "opacity", 1);
     check(opacity >= 0 && opacity <= 1, `画像 ${id} の不透明度が不正です`);
-    ordered.push({
+    candidates.push({
       order: decodeOrder(storedVariant(row, "sort_order")),
+      sourceId: integer(row.image, "image"),
+      playbackState: number(row.playback_state, "playback_state", 0),
+      playbackFrame: number(row.playback_frame, "playback_frame", 0),
       image: {
-        id, data: source.data, mime, width, height, opacity, stackOrder: rank.get(id)!,
+        id, data: new Uint8Array(), mime: "", width, height, opacity, stackOrder: rank.get(id)!,
         z: number(row.z, "z", 0), item: parent
           ? multiply(parent.transform, decodeTransform(storedVariant(row, "transform")))
           : decodeTransform(storedVariant(row, "transform")),
@@ -249,6 +287,26 @@ export function boardFromDatabase(db: Database): Board {
         clip: decodeClip(storedVariant(row, "image_bounds")),
       },
     });
+  }
+  const sourceIds = [...new Set(candidates.map(candidate => candidate.sourceId))];
+  const sourceRows = sourceIds.length
+    ? storedRows(db, "images", `WHERE id IN (${sourceIds.join(",")})`)
+    : new Map<number, StoredRow>();
+  for (const candidate of candidates) {
+    const data = sourceRows.get(candidate.sourceId)?.values.data;
+    if (!(data instanceof Uint8Array)) {
+      warnings.add("外部リンク画像または画像データのない項目は表示していません"); continue;
+    }
+    const mime = imageMime(data);
+    if (mime !== "image/gif" && (candidate.playbackState !== 0 || candidate.playbackFrame !== 0)) {
+      warnings.add("動画と保存された再生フレームは未対応のため表示していません"); continue;
+    }
+    if (!mime) {
+      warnings.add("PNG、JPEG、GIF、WebP、BMP、SVG、HEIC以外の画像は表示していません"); continue;
+    }
+    candidate.image.data = data;
+    candidate.image.mime = mime;
+    ordered.push({ order: candidate.order, image: candidate.image });
     if (mime === "image/gif" || mime === "image/webp")
       warnings.add("GIFとWebPは先頭フレームを静止表示し、元の画像データを保持します");
   }

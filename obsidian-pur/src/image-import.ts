@@ -5,7 +5,8 @@ import { decodeSvg, svgDimensions } from "./svg";
 import { decodeHeic, heicDimensions, heicPixels, heicBitmap } from "./heic";
 import type { HeicLimits } from "./heic-codec";
 
-export function imageDimensions(data: Uint8Array): { width: number; height: number; mime: string } {
+export function imageDimensions(data: Uint8Array, maxPixels = 40_000_000):
+    { width: number; height: number; mime: string } {
   const mime = imageMime(data);
   check(mime, "対応する画像はPNG、JPEG、GIF、WebP、BMP、SVG、HEICです");
   if (mime === "image/svg+xml") return { ...svgDimensions(data), mime };
@@ -78,21 +79,26 @@ export function imageDimensions(data: Uint8Array): { width: number; height: numb
       pos += length;
     }
   }
-  check(width > 0 && height > 0 && width * height <= 40_000_000,
-    "画像の寸法が不正か、1画像40メガピクセルの上限を超えています");
+  check(width > 0 && height > 0 && width * height <= maxPixels,
+    `画像の寸法が不正か、1画像${maxPixels / 1_000_000}メガピクセルの上限を超えています`);
   return { width, height, mime };
 }
 
 export async function decodeRaster(data: Uint8Array, mime: string, signal: AbortSignal,
-  limits: HeicLimits = {}): Promise<ImageBitmap> {
+  limits: HeicLimits = {}, target?: { width: number; height: number }): Promise<ImageBitmap> {
   signal.throwIfAborted();
   if (mime === "image/svg+xml") return decodeSvg(data, signal);
   if (mime === "image/heic" || mime === "image/heic-sequence") return decodeHeic(data, signal, limits);
   let bitmap: ImageBitmap;
   try {
     // createImageBitmap selects the default (first) frame of an animated image.
+    // A target size asks the decoder for a downscaled bitmap directly, which
+    // avoids materialising a full-resolution bitmap just to display it small.
+    // Decoders that ignore the resize options return the native size; the
+    // caller accounts for the bitmap's actual dimensions.
     bitmap = await createImageBitmap(new Blob([Uint8Array.from(data)], { type: mime }),
-      { imageOrientation: "none" });
+      target ? { imageOrientation: "none", resizeWidth: target.width, resizeHeight: target.height,
+        resizeQuality: "high" } : { imageOrientation: "none" });
   } catch (error) {
     throw new Error(`${mime}をこの端末の画像デコーダーで展開できません: ${
       error instanceof Error ? error.message : String(error)}`);
